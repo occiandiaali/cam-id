@@ -30,13 +30,26 @@
   #stage canvas { touch-action:manipulation; cursor:pointer; }
   #hint { color:var(--muted); font-size:.85rem; text-align:center; }
   #error { color:#c33; max-width:520px; }
+
+  /* Loading overlay */
+  #loading { position:absolute; inset:0; display:flex; flex-direction:column; align-items:center;
+    justify-content:center; gap:16px; background:#000; color:#fff; z-index:2; }
+  #loading.hidden { display:none; }
+  .spinner { width:54px; height:54px; border-radius:50%; border:5px solid #333; border-top-color:#0f8;
+    animation:spin 0.9s linear infinite; }
+  .dots span { animation:blink 1.4s infinite both; }
+  .dots span:nth-child(2) { animation-delay:.2s; }
+  .dots span:nth-child(3) { animation-delay:.4s; }
+  @keyframes spin { to { transform:rotate(360deg); } }
+  @keyframes blink { 0%,80%,100% { opacity:.2; } 40% { opacity:1; } }
+  @media (prefers-reduced-motion: reduce) { .spinner { animation:none; border-top-color:#333; } .dots span { animation:none; } }
 </style>
 </head>
 <body>
 
 <main id="landing" class="view active">
   <h1>Object Identifier</h1>
-  <p>Point your camera at objects. Each one is outlined and named. Tap inside a box to hear its name.</p>
+  <p>Point your camera at objects. Each one is outlined and described. Tap inside a box to hear it spoken aloud.</p>
   <button id="launch">Launch camera</button>
   <p id="error" role="alert"></p>
   <p style="font-size:.85rem">Everything runs on your device. No video is uploaded.</p>
@@ -44,7 +57,7 @@
 
 <section id="camera" class="view">
   <div class="bar">
-    <span id="status">Loading model…</span>
+    <span id="status" role="status" aria-live="polite">Loading model…</span>
     <div class="btns">
       <button id="flip" class="secondary">Flip</button>
       <button id="end">End</button>
@@ -53,8 +66,12 @@
   <div id="stage">
     <video id="video" playsinline muted></video>
     <canvas id="overlay"></canvas>
+    <div id="loading" role="status">
+      <div class="spinner"></div>
+      <div id="loadingText">Loading model<span class="dots"><span>.</span><span>.</span><span>.</span></span></div>
+    </div>
   </div>
-  <p id="hint">Tap inside a box to hear the item’s name.</p>
+  <p id="hint">Tap inside a box to hear what it says.</p>
 </section>
 
 <!-- Pinned versions. To self-host, download these files and change the paths. -->
@@ -62,26 +79,32 @@
 <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js"></script>
 <script>
 (function () {
-  // ---- Tunables for low-end devices ----
   var CFG = {
-    base: 'lite_mobilenet_v2',   // smallest/fastest COCO-SSD model
-    minScore: 0.5,
+    base: 'lite_mobilenet_v2',
+    minScore: 0.2,        // keep weak COCO guesses so they can be reported as "Unidentified object"
     maxBoxes: 10,
-    intervalMs: 250,             // ~4 detections/second; raise to go lighter
-    width: 480, height: 360      // low-res capture keeps inference cheap
+    intervalMs: 250,
+    width: 480, height: 360,
+    generic: true         // set false to switch off the "something is there" detector
   };
 
   var $ = function (id) { return document.getElementById(id); };
   var landing = $('landing'), cam = $('camera'), video = $('video'),
       canvas = $('overlay'), ctx = canvas.getContext('2d'),
-      statusEl = $('status'), errorEl = $('error');
+      statusEl = $('status'), errorEl = $('error'),
+      loadingEl = $('loading'), loadingText = $('loadingText');
+  var gcan = document.createElement('canvas'), gctx = gcan.getContext('2d', { willReadFrequently: true });
 
   var model = null, stream = null, running = false, timer = null,
-      facing = 'environment', preds = [];
+      facing = 'environment', items = [], prevGen = [], session = 0;
 
   function show(view) {
     landing.classList.toggle('active', view === 'landing');
     cam.classList.toggle('active', view === 'camera');
+  }
+  function setLoading(on, html) {
+    loadingEl.classList.toggle('hidden', !on);
+    if (html) loadingText.innerHTML = html;
   }
 
   async function loadModel() {
@@ -95,8 +118,7 @@
     stopStream();
     stream = await navigator.mediaDevices.getUserMedia({
       audio: false,
-      video: { facingMode: facing,
-               width: { ideal: CFG.width }, height: { ideal: CFG.height } }
+      video: { facingMode: facing, width: { ideal: CFG.width }, height: { ideal: CFG.height } }
     });
     video.srcObject = stream;
     await video.play();
@@ -111,16 +133,24 @@
     video.srcObject = null;
   }
 
+  // The camera is only requested AFTER the model has finished loading.
   async function launch() {
+    var my = ++session;
     errorEl.textContent = '';
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       errorEl.textContent = 'Camera access needs a secure (https) connection and a modern browser.';
       return;
     }
     show('camera');
+    setLoading(true, 'Loading model<span class="dots"><span>.</span><span>.</span><span>.</span></span>');
     statusEl.textContent = 'Loading model…';
     try {
-      await Promise.all([loadModel(), startCamera()]);
+      await loadModel();
+      if (my !== session) return;               // user pressed End while loading
+      statusEl.textContent = 'Starting camera…';
+      setLoading(true, 'Starting camera<span class="dots"><span>.</span><span>.</span><span>.</span></span>');
+      await startCamera();
+      if (my !== session) { stopStream(); return; }
     } catch (e) {
       end();
       errorEl.textContent = (e && e.name === 'NotAllowedError')
@@ -128,45 +158,162 @@
         : 'Could not start: ' + (e && e.message ? e.message : e);
       return;
     }
+    setLoading(false);
     running = true;
     statusEl.textContent = 'Running (' + tf.getBackend() + ')';
     loop();
   }
 
+  // ---------- Geometry helpers ----------
+  function inter(a, b) {
+    var w = Math.min(a[0] + a[2], b[0] + b[2]) - Math.max(a[0], b[0]);
+    var h = Math.min(a[1] + a[3], b[1] + b[3]) - Math.max(a[1], b[1]);
+    return (w > 0 && h > 0) ? w * h : 0;
+  }
+  function iou(a, b) {
+    var i = inter(a, b);
+    return i / (a[2] * a[3] + b[2] * b[3] - i);
+  }
+
+  // ---------- Generic "something is there" detector ----------
+  // Class-agnostic: finds clusters of strong edges on a tiny grayscale copy of the frame.
+  function genericBoxes() {
+    var vw = video.videoWidth, vh = video.videoHeight;
+    if (!vw) return [];
+    var gw = 64, gh = Math.max(8, Math.round(gw * vh / vw)), n = gw * gh;
+    if (gcan.width !== gw || gcan.height !== gh) { gcan.width = gw; gcan.height = gh; }
+    gctx.drawImage(video, 0, 0, gw, gh);
+    var d = gctx.getImageData(0, 0, gw, gh).data, gray = new Float32Array(n), i, x, y;
+    for (i = 0; i < n; i++) gray[i] = 0.299 * d[4 * i] + 0.587 * d[4 * i + 1] + 0.114 * d[4 * i + 2];
+
+    var mag = new Float32Array(n), sum = 0, cnt = 0;
+    for (y = 1; y < gh - 1; y++) for (x = 1; x < gw - 1; x++) {
+      i = y * gw + x;
+      var gx = -gray[i - gw - 1] + gray[i - gw + 1] - 2 * gray[i - 1] + 2 * gray[i + 1] - gray[i + gw - 1] + gray[i + gw + 1];
+      var gy = -gray[i - gw - 1] - 2 * gray[i - gw] - gray[i - gw + 1] + gray[i + gw - 1] + 2 * gray[i + gw] + gray[i + gw + 1];
+      var m = Math.abs(gx) + Math.abs(gy);
+      mag[i] = m; sum += m; cnt++;
+    }
+    var thr = Math.max(80, 2.5 * sum / cnt), mask = new Uint8Array(n);
+    for (i = 0; i < n; i++) mask[i] = mag[i] > thr ? 1 : 0;
+
+    for (var pass = 0; pass < 2; pass++) {          // dilate to join edges into blobs
+      var out = new Uint8Array(n);
+      for (y = 1; y < gh - 1; y++) for (x = 1; x < gw - 1; x++) {
+        i = y * gw + x;
+        if (mask[i] || mask[i - 1] || mask[i + 1] || mask[i - gw] || mask[i + gw] ||
+            mask[i - gw - 1] || mask[i - gw + 1] || mask[i + gw - 1] || mask[i + gw + 1]) out[i] = 1;
+      }
+      mask = out;
+    }
+
+    var seen = new Uint8Array(n), res = [], sx = vw / gw, sy = vh / gh;
+    for (i = 0; i < n; i++) {
+      if (!mask[i] || seen[i]) continue;
+      var stack = [i], c = 0, x0 = gw, x1 = 0, y0 = gh, y1 = 0;
+      seen[i] = 1;
+      while (stack.length) {
+        var p = stack.pop(), px = p % gw, py = (p / gw) | 0;
+        c++;
+        if (px < x0) x0 = px; if (px > x1) x1 = px;
+        if (py < y0) y0 = py; if (py > y1) y1 = py;
+        var nb = [p - 1, p + 1, p - gw, p + gw];
+        for (var k = 0; k < 4; k++) {
+          var q = nb[k];
+          if (q >= 0 && q < n && mask[q] && !seen[q] && Math.abs((q % gw) - px) <= 1) { seen[q] = 1; stack.push(q); }
+        }
+      }
+      var bw = x1 - x0 + 1, bh = y1 - y0 + 1, frac = bw * bh / n;
+      if (c < 40 || frac < 0.04 || frac > 0.7) continue;
+      var pad = (bw > 8 && bh > 8) ? 2 : 0;       // undo dilation growth
+      res.push([(x0 + pad) * sx, (y0 + pad) * sy, (bw - 2 * pad) * sx, (bh - 2 * pad) * sy]);
+    }
+    return res;
+  }
+
+  // ---------- Labels based on certainty ----------
+  function article(w) { return /^[aeiou]/i.test(w) ? 'an ' : 'a '; }
+  function describe(pct, cls) {
+    if (pct <= 50) return { tier: 0, text: 'Unidentified object' };
+    if (pct <= 80) return { tier: 1, text: 'Looks like ' + article(cls) + cls };
+    return { tier: 2, text: "Pretty sure it's " + article(cls) + cls };
+  }
+
+  // ---------- Detection loop ----------
   function loop() {
     if (!running) return;
     var t0 = performance.now();
     var next = function () {
       if (!running) return;
-      var wait = Math.max(0, CFG.intervalMs - (performance.now() - t0));
-      timer = setTimeout(loop, wait);
+      timer = setTimeout(loop, Math.max(0, CFG.intervalMs - (performance.now() - t0)));
     };
     if (document.hidden || video.readyState < 2) { next(); return; }
-    model.detect(video, CFG.maxBoxes, CFG.minScore).then(function (p) {
+    model.detect(video, CFG.maxBoxes, CFG.minScore).then(function (preds) {
       if (!running) return;
-      preds = p;
+      buildItems(preds);
       draw();
       next();
     }).catch(next);
   }
 
+  function buildItems(preds) {
+    preds.sort(function (a, b) { return b.score - a.score; });
+    var kept = [];
+    preds.forEach(function (p) {                    // drop duplicate boxes across classes
+      if (!kept.some(function (k) { return iou(k.bbox, p.bbox) > 0.6; })) kept.push(p);
+    });
+    items = kept.map(function (p) {
+      var pct = Math.round(p.score * 100), d = describe(pct, p.class);
+      return { bbox: p.bbox, tier: d.tier, text: d.text, pct: pct };
+    });
+
+    if (CFG.generic) {
+      var cand = genericBoxes();
+      var fresh = cand.filter(function (g) {        // must persist across two cycles (cuts flicker)
+        return prevGen.some(function (o) { return iou(g, o) > 0.3; });
+      }).filter(function (g) {                      // skip anything COCO already boxed
+        return !items.some(function (it) {
+          return inter(g, it.bbox) / (g[2] * g[3]) > 0.4 || iou(g, it.bbox) > 0.3;
+        });
+      });
+      prevGen = cand;
+      fresh.sort(function (a, b) { return b[2] * b[3] - a[2] * a[3]; });
+      fresh.slice(0, 3).forEach(function (g) {
+        items.push({ bbox: g, tier: 0, text: 'Unidentified object', pct: null });
+      });
+    }
+  }
+
+  var COLORS = ['#ff6b6b', '#ffc933', '#2eea8b'];
   function draw() {
     ctx.clearRect(0, 0, canvas.width, canvas.height);
-    var s = Math.max(1, canvas.width / 480);  // scale text/lines to resolution
+    var s = Math.max(1, canvas.width / 480);
     ctx.lineWidth = 3 * s;
-    ctx.font = (14 * s) + 'px system-ui, Arial, sans-serif';
+    ctx.font = (15 * s) + 'px system-ui, Arial, sans-serif';
     ctx.textBaseline = 'top';
-    preds.forEach(function (p) {
-      var b = p.bbox, label = p.class + ' ' + Math.round(p.score * 100) + '%';
-      ctx.strokeStyle = '#0f8';
+    items.forEach(function (it) {
+      var b = it.bbox, label = it.text + (it.pct !== null && it.tier > 0 ? ' (' + it.pct + '%)' : '');
+      ctx.strokeStyle = COLORS[it.tier];
       ctx.strokeRect(b[0], b[1], b[2], b[3]);
-      var w = ctx.measureText(label).width + 8 * s, h = 20 * s;
+      var w = ctx.measureText(label).width + 10 * s, h = 22 * s;
+      var x = Math.min(b[0], Math.max(0, canvas.width - w));
       var y = b[1] >= h ? b[1] - h : b[1];
-      ctx.fillStyle = '#0f8';
-      ctx.fillRect(b[0], y, w, h);
+      ctx.fillStyle = COLORS[it.tier];
+      ctx.fillRect(x, y, w, h);
       ctx.fillStyle = '#000';
-      ctx.fillText(label, b[0] + 4 * s, y + 3 * s);
+      ctx.fillText(label, x + 5 * s, y + 3 * s);
     });
+  }
+
+  // Where the box sits in the frame, from the user's point of view.
+  // Rear camera: image left = user's left. Front camera is not mirrored on screen,
+  // so image left = user's right and the sides are swapped.
+  function position(b) {
+    var cx = (b[0] + b[2] / 2) / canvas.width;
+    if (b[2] / canvas.width > 0.7 || (cx >= 0.33 && cx <= 0.67)) return 'ahead';
+    var imageLeft = cx < 0.33;
+    var userLeft = facing === 'user' ? !imageLeft : imageLeft;
+    return userLeft ? 'on your left' : 'on your right';
   }
 
   function speak(text) {
@@ -177,34 +324,36 @@
     speechSynthesis.speak(u);
   }
 
-  // Tap inside a box -> speak. If boxes overlap, pick the smallest one.
   canvas.addEventListener('click', function (e) {
     var r = canvas.getBoundingClientRect();
     var x = (e.clientX - r.left) * canvas.width / r.width;
     var y = (e.clientY - r.top) * canvas.height / r.height;
     var hit = null;
-    preds.forEach(function (p) {
-      var b = p.bbox;
+    items.forEach(function (it) {
+      var b = it.bbox;
       if (x >= b[0] && x <= b[0] + b[2] && y >= b[1] && y <= b[1] + b[3]) {
-        if (!hit || b[2] * b[3] < hit.bbox[2] * hit.bbox[3]) hit = p;
+        if (!hit || b[2] * b[3] < hit.bbox[2] * hit.bbox[3]) hit = it;
       }
     });
-    if (hit) speak(hit.class);
+    if (hit) speak(hit.text + ', ' + position(hit.bbox));
   });
 
   function end() {
+    session++;
     running = false;
     clearTimeout(timer);
-    preds = [];
+    items = []; prevGen = [];
     ctx.clearRect(0, 0, canvas.width, canvas.height);
     if ('speechSynthesis' in window) speechSynthesis.cancel();
     stopStream();
+    setLoading(false);
     show('landing');
   }
 
   $('launch').addEventListener('click', launch);
   $('end').addEventListener('click', end);
   $('flip').addEventListener('click', async function () {
+    if (!running) return;
     facing = facing === 'environment' ? 'user' : 'environment';
     try { await startCamera(); } catch (e) { statusEl.textContent = 'Could not switch camera'; }
   });
