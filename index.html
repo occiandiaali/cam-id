@@ -1,0 +1,215 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Object Identifier</title>
+<style>
+  :root { --bg:#fff; --fg:#111; --muted:#555; --accent:#0a6; --line:#ddd; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#111; --fg:#eee; --muted:#aaa; --accent:#3d9; --line:#333; }
+  }
+  * { box-sizing: border-box; }
+  html, body { margin:0; height:100%; background:var(--bg); color:var(--fg);
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif; }
+  .view { display:none; min-height:100%; padding:20px; }
+  .view.active { display:flex; flex-direction:column; align-items:center; }
+  #landing { justify-content:center; text-align:center; max-width:520px; margin:0 auto; gap:14px; }
+  h1 { margin:0; font-size:1.8rem; }
+  p { margin:0; color:var(--muted); line-height:1.5; }
+  button { font:inherit; padding:12px 22px; border-radius:8px; border:2px solid var(--accent);
+    background:var(--accent); color:#fff; cursor:pointer; }
+  button.secondary { background:transparent; color:var(--fg); border-color:var(--line); }
+  button:focus-visible { outline:3px solid var(--fg); outline-offset:2px; }
+  #camera { padding:10px; gap:10px; width:100%; max-width:900px; margin:0 auto; }
+  .bar { display:flex; gap:8px; width:100%; align-items:center; justify-content:space-between; flex-wrap:wrap; }
+  .bar .btns { display:flex; gap:8px; }
+  #status { color:var(--muted); font-size:.9rem; }
+  #stage { position:relative; width:100%; background:#000; border-radius:6px; overflow:hidden; aspect-ratio:4/3; }
+  #stage video, #stage canvas { position:absolute; inset:0; width:100%; height:100%; }
+  #stage canvas { touch-action:manipulation; cursor:pointer; }
+  #hint { color:var(--muted); font-size:.85rem; text-align:center; }
+  #error { color:#c33; max-width:520px; }
+</style>
+</head>
+<body>
+
+<main id="landing" class="view active">
+  <h1>Object Identifier</h1>
+  <p>Point your camera at objects. Each one is outlined and named. Tap inside a box to hear its name.</p>
+  <button id="launch">Launch camera</button>
+  <p id="error" role="alert"></p>
+  <p style="font-size:.85rem">Everything runs on your device. No video is uploaded.</p>
+</main>
+
+<section id="camera" class="view">
+  <div class="bar">
+    <span id="status">Loading model…</span>
+    <div class="btns">
+      <button id="flip" class="secondary">Flip</button>
+      <button id="end">End</button>
+    </div>
+  </div>
+  <div id="stage">
+    <video id="video" playsinline muted></video>
+    <canvas id="overlay"></canvas>
+  </div>
+  <p id="hint">Tap inside a box to hear the item’s name.</p>
+</section>
+
+<!-- Pinned versions. To self-host, download these files and change the paths. -->
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js"></script>
+<script>
+(function () {
+  // ---- Tunables for low-end devices ----
+  var CFG = {
+    base: 'lite_mobilenet_v2',   // smallest/fastest COCO-SSD model
+    minScore: 0.5,
+    maxBoxes: 10,
+    intervalMs: 250,             // ~4 detections/second; raise to go lighter
+    width: 480, height: 360      // low-res capture keeps inference cheap
+  };
+
+  var $ = function (id) { return document.getElementById(id); };
+  var landing = $('landing'), cam = $('camera'), video = $('video'),
+      canvas = $('overlay'), ctx = canvas.getContext('2d'),
+      statusEl = $('status'), errorEl = $('error');
+
+  var model = null, stream = null, running = false, timer = null,
+      facing = 'environment', preds = [];
+
+  function show(view) {
+    landing.classList.toggle('active', view === 'landing');
+    cam.classList.toggle('active', view === 'camera');
+  }
+
+  async function loadModel() {
+    if (model) return model;
+    await tf.ready();
+    model = await cocoSsd.load({ base: CFG.base });
+    return model;
+  }
+
+  async function startCamera() {
+    stopStream();
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: false,
+      video: { facingMode: facing,
+               width: { ideal: CFG.width }, height: { ideal: CFG.height } }
+    });
+    video.srcObject = stream;
+    await video.play();
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+    $('stage').style.aspectRatio = video.videoWidth + ' / ' + video.videoHeight;
+  }
+
+  function stopStream() {
+    if (stream) stream.getTracks().forEach(function (t) { t.stop(); });
+    stream = null;
+    video.srcObject = null;
+  }
+
+  async function launch() {
+    errorEl.textContent = '';
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      errorEl.textContent = 'Camera access needs a secure (https) connection and a modern browser.';
+      return;
+    }
+    show('camera');
+    statusEl.textContent = 'Loading model…';
+    try {
+      await Promise.all([loadModel(), startCamera()]);
+    } catch (e) {
+      end();
+      errorEl.textContent = (e && e.name === 'NotAllowedError')
+        ? 'Camera permission was denied. Allow camera access and try again.'
+        : 'Could not start: ' + (e && e.message ? e.message : e);
+      return;
+    }
+    running = true;
+    statusEl.textContent = 'Running (' + tf.getBackend() + ')';
+    loop();
+  }
+
+  function loop() {
+    if (!running) return;
+    var t0 = performance.now();
+    var next = function () {
+      if (!running) return;
+      var wait = Math.max(0, CFG.intervalMs - (performance.now() - t0));
+      timer = setTimeout(loop, wait);
+    };
+    if (document.hidden || video.readyState < 2) { next(); return; }
+    model.detect(video, CFG.maxBoxes, CFG.minScore).then(function (p) {
+      if (!running) return;
+      preds = p;
+      draw();
+      next();
+    }).catch(next);
+  }
+
+  function draw() {
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    var s = Math.max(1, canvas.width / 480);  // scale text/lines to resolution
+    ctx.lineWidth = 3 * s;
+    ctx.font = (14 * s) + 'px system-ui, Arial, sans-serif';
+    ctx.textBaseline = 'top';
+    preds.forEach(function (p) {
+      var b = p.bbox, label = p.class + ' ' + Math.round(p.score * 100) + '%';
+      ctx.strokeStyle = '#0f8';
+      ctx.strokeRect(b[0], b[1], b[2], b[3]);
+      var w = ctx.measureText(label).width + 8 * s, h = 20 * s;
+      var y = b[1] >= h ? b[1] - h : b[1];
+      ctx.fillStyle = '#0f8';
+      ctx.fillRect(b[0], y, w, h);
+      ctx.fillStyle = '#000';
+      ctx.fillText(label, b[0] + 4 * s, y + 3 * s);
+    });
+  }
+
+  function speak(text) {
+    if (!('speechSynthesis' in window)) return;
+    speechSynthesis.cancel();
+    var u = new SpeechSynthesisUtterance(text);
+    u.rate = 0.9;
+    speechSynthesis.speak(u);
+  }
+
+  // Tap inside a box -> speak. If boxes overlap, pick the smallest one.
+  canvas.addEventListener('click', function (e) {
+    var r = canvas.getBoundingClientRect();
+    var x = (e.clientX - r.left) * canvas.width / r.width;
+    var y = (e.clientY - r.top) * canvas.height / r.height;
+    var hit = null;
+    preds.forEach(function (p) {
+      var b = p.bbox;
+      if (x >= b[0] && x <= b[0] + b[2] && y >= b[1] && y <= b[1] + b[3]) {
+        if (!hit || b[2] * b[3] < hit.bbox[2] * hit.bbox[3]) hit = p;
+      }
+    });
+    if (hit) speak(hit.class);
+  });
+
+  function end() {
+    running = false;
+    clearTimeout(timer);
+    preds = [];
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    if ('speechSynthesis' in window) speechSynthesis.cancel();
+    stopStream();
+    show('landing');
+  }
+
+  $('launch').addEventListener('click', launch);
+  $('end').addEventListener('click', end);
+  $('flip').addEventListener('click', async function () {
+    facing = facing === 'environment' ? 'user' : 'environment';
+    try { await startCamera(); } catch (e) { statusEl.textContent = 'Could not switch camera'; }
+  });
+  window.addEventListener('pagehide', end);
+})();
+</script>
+</body>
+</html>
